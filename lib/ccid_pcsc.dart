@@ -3,15 +3,33 @@ import 'dart:async';
 import 'package:convert/convert.dart';
 import 'package:dart_pcsc/dart_pcsc.dart';
 import 'package:flutter/foundation.dart';
-import 'package:flutter/services.dart';
 
 import 'ccid.dart';
 import 'ccid_platform_interface.dart';
+import 'src/pcsc_monitor.dart';
 
 const _maxCapduHexLength = 2 * 1024 * 1024;
 
 /// An implementation of [CcidPlatform] that uses dart_pcsc.
 class PcscCcid extends CcidPlatform {
+  @override
+  Stream<List<String>> get readers =>
+      pcscReaders(listReaders).distinct(listEquals);
+
+  final _monitors = <String, PcscMonitor>{};
+
+  @override
+  Future<void> openReader(String reader, SlotUpdate update) async {
+    final monitor = PcscMonitor(reader, update);
+    await monitor.start();
+    _monitors[reader] = monitor;
+  }
+
+  @override
+  Future<void> closeReader(String reader) async {
+    await _monitors.remove(reader)?.close();
+  }
+
   final context = Context(Scope.user);
   final readerCardMap = <String, Card>{};
   var _initialized = false;
@@ -103,7 +121,9 @@ class PcscCcid extends CcidPlatform {
       final card = readerCardMap.remove(reader);
       try {
         if (card != null) {
-          await card.disconnect(Disposition.resetCard);
+          await card.disconnect(_monitors.containsKey(reader)
+              ? Disposition.leaveCard
+              : Disposition.resetCard);
         }
       } finally {
         if (readerCardMap.isEmpty && _initialized) {

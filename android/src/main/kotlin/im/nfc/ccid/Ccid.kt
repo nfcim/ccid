@@ -1,7 +1,11 @@
 package im.nfc.ccid
 
 import android.hardware.usb.UsbDeviceConnection
+import android.hardware.usb.UsbConstants
 import android.hardware.usb.UsbEndpoint
+import android.hardware.usb.UsbRequest
+import java.nio.ByteBuffer
+import java.util.concurrent.TimeoutException
 import android.hardware.usb.UsbInterface
 
 class Ccid(
@@ -10,8 +14,9 @@ class Ccid(
     private val bulkIn: UsbEndpoint,
     private val bulkOut: UsbEndpoint
 ) {
+    var initialStatus = 2
     private var currentSeq = 0.toByte()
-    private var closed = false
+    @Volatile private var closed = false
     var maxApduLength = MAX_CAPDU_LENGTH
         private set
 
@@ -34,16 +39,59 @@ class Ccid(
 
     @Synchronized
     fun iccPowerOff() {
+        slotCommand(MESSAGE_TYPE_PC_TO_RDR_ICCPOWEROFF)
+    }
+
+    @Synchronized
+    fun slotStatus(): Int = slotCommand(0x65)
+
+    private fun slotCommand(type: Byte): Int {
         if (closed) throw CcidException("Reader is closed")
         val seq = currentSeq++
-        val command = byteArrayOf(
-            MESSAGE_TYPE_PC_TO_RDR_ICCPOWEROFF,
-            0x00, 0x00, 0x00, 0x00,
-            0x00,
-            seq,
-            0x00, 0x00, 0x00
-        )
-        sendCcidPcToRdrMessage(command)
+        sendCcidPcToRdrMessage(byteArrayOf(type, 0, 0, 0, 0, 0, seq, 0, 0, 0))
+        var response: CcidRdrToPcMessage
+        do {
+            response = receiveRawMessage(seq, 0x81.toByte())
+        } while (response.isStatusTimeoutExtensionRequest)
+        return response.checkedSlotStatus()
+    }
+
+    // Only the interrupt request runs outside the serial bulk I/O executor.
+    // Keep a bounded wait so close never depends on another card insertion.
+    fun observeChanges(onChange: (Boolean) -> Unit, fallback: () -> Unit) {
+        val endpoint = (0 until usbInterface.endpointCount).map { usbInterface.getEndpoint(it) }
+            .firstOrNull { it.direction == UsbConstants.USB_DIR_IN &&
+                it.type == UsbConstants.USB_ENDPOINT_XFER_INT } ?: return fallback()
+        Thread({
+            val request = UsbRequest()
+            try {
+                run {
+                    if (!request.initialize(usbDeviceConnection, endpoint)) return@run
+                    val buffer = ByteBuffer.allocateDirect(endpoint.maxPacketSize)
+                    while (!closed) {
+                        buffer.clear()
+                        if (!request.queue(buffer)) break
+                        while (!closed) {
+                            try {
+                                if (usbDeviceConnection.requestWait(500) !== request) return@run
+                                break
+                            } catch (_: TimeoutException) {
+                                continue
+                            }
+                        }
+                        if (closed) return@run
+                        if (buffer.position() < 2 || buffer.get(0) != 0x50.toByte()) break
+                        val flags = buffer.get(1).toInt()
+                        if (flags and 2 != 0) onChange(flags and 1 != 0)
+                    }
+                }
+            } catch (_: Exception) {
+                // Some devices advertise Interrupt IN but only support polling.
+            } finally {
+                request.close()
+                if (!closed) fallback()
+            }
+        }, "ccid-slot-events").start()
     }
 
     @Synchronized
@@ -158,7 +206,7 @@ class Ccid(
     private fun receiveCcidRdrToPcMessage(expectedSeq: Byte): CcidRdrToPcMessage {
         var message: CcidRdrToPcMessage
         do {
-            message = receiveRawMessage(expectedSeq)
+            message = receiveRawMessage(expectedSeq, MESSAGE_TYPE_RDR_TO_PC_DATABLOCK)
         } while (message.isStatusTimeoutExtensionRequest)
 
         if (!message.isStatusSuccess) {
@@ -168,7 +216,7 @@ class Ccid(
         return message
     }
 
-    private fun receiveRawMessage(expectedSeq: Byte): CcidRdrToPcMessage {
+    private fun receiveRawMessage(expectedSeq: Byte, type: Byte): CcidRdrToPcMessage {
         var retries = 3
         var bytesRead = 0
         var message: CcidRdrToPcMessage? = null
@@ -183,7 +231,7 @@ class Ccid(
                 if (bytesRead < HEADER_SIZE) {
                     throw CcidException("Incorrect header")
                 }
-                if (buffer[0] != MESSAGE_TYPE_RDR_TO_PC_DATABLOCK) {
+                if (buffer[0] != type || buffer[5] != 0.toByte()) {
                     throw CcidException("Unexpected message type")
                 }
                 message = CcidRdrToPcMessage.parseHeader(buffer)
@@ -274,6 +322,13 @@ data class CcidRdrToPcMessage(
 
     val isStatusTimeoutExtensionRequest: Boolean
         get() = commandStatus == 0x02
+
+    fun checkedSlotStatus(): Int {
+        if (messageType != 0x81.toByte() || length != 0 || commandStatus != 0 || iccStatus == 3) {
+            throw CcidException("Invalid slot status: $status, error: $error")
+        }
+        return iccStatus
+    }
 
     val isStatusSuccess: Boolean
         get() = commandStatus == 0x00 && iccStatus == 0x00

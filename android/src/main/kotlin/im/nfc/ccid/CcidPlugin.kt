@@ -11,7 +11,6 @@ import android.os.Handler
 import android.os.Looper
 import androidx.core.content.ContextCompat
 import androidx.core.content.IntentCompat
-import io.flutter.Log
 import io.flutter.embedding.engine.plugins.FlutterPlugin
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
@@ -32,11 +31,16 @@ class CcidPlugin : FlutterPlugin, MethodCallHandler {
     private var readers = mutableMapOf<String, Reader>()
     private val pendingConnections = mutableMapOf<ReaderId, PendingConnection>()
     private val pendingTransceives = mutableSetOf<PendingTransceive>()
+    private val watches = mutableMapOf<String, SlotWatch>()
+    private var watchingReaders = false
     private var nextPermissionRequestCode = 0
     private var receiverRegistered = false
 
     private val usbReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action == UsbManager.ACTION_USB_DEVICE_ATTACHED && watchingReaders) {
+                channel.invokeMethod("readersChanged", listReaders())
+            }
             if (intent.action == ACTION_USB_PERMISSION) {
                 val device = IntentCompat.getParcelableExtra(
                     intent, UsbManager.EXTRA_DEVICE, UsbDevice::class.java
@@ -44,13 +48,11 @@ class CcidPlugin : FlutterPlugin, MethodCallHandler {
                 val deviceName = intent.getStringExtra(EXTRA_DEVICE_NAME)
                 val interfaceIdx = intent.getIntExtra(EXTRA_INTERFACE_INDEX, -1)
                 if (deviceName == null || interfaceIdx < 0) {
-                    Log.e(TAG, "Reader identity missing from permission result")
                     return
                 }
                 val readerId = ReaderId(deviceName, interfaceIdx)
                 val pendingConnection = pendingConnections[readerId]
                 if (pendingConnection == null) {
-                    Log.d(TAG, "Ignoring stale USB permission result for $readerId")
                     return
                 }
                 if (device == null || device.deviceName != deviceName) {
@@ -74,7 +76,6 @@ class CcidPlugin : FlutterPlugin, MethodCallHandler {
                 }
                 if (!intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)) {
                     pendingConnections.remove(readerId)
-                    Log.d(TAG, "permission denied for device $device")
                     pendingConnection.result.error(
                         "CCID_USB_PERMISSION_DENIED",
                         "USB permission denied",
@@ -102,6 +103,9 @@ class CcidPlugin : FlutterPlugin, MethodCallHandler {
                         "CCID_READER_NOT_FOUND",
                         "Reader disconnected"
                     )
+                    readers.filterValues { it.deviceName == detachedDevice.deviceName }.keys.forEach {
+                        watches.remove(it)?.close()
+                    }
                     readers.values
                         .filter { it.deviceName == detachedDevice.deviceName }
                         .mapNotNull { it.ccid }
@@ -109,7 +113,7 @@ class CcidPlugin : FlutterPlugin, MethodCallHandler {
                     readers.entries.removeIf { (_, reader) ->
                         reader.deviceName == detachedDevice.deviceName
                     }
-                    Log.d(TAG, "USB device detached: $detachedDevice")
+                    if (watchingReaders) channel.invokeMethod("readersChanged", readers.keys.toList())
                 }
             }
         }
@@ -123,6 +127,7 @@ class CcidPlugin : FlutterPlugin, MethodCallHandler {
         channel.setMethodCallHandler(this)
 
         val filter = IntentFilter(ACTION_USB_PERMISSION).apply {
+            addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED)
             addAction(UsbManager.ACTION_USB_DEVICE_DETACHED)
         }
         ContextCompat.registerReceiver(
@@ -134,11 +139,46 @@ class CcidPlugin : FlutterPlugin, MethodCallHandler {
     @OptIn(ExperimentalStdlibApi::class)
     override fun onMethodCall(call: MethodCall, result: Result) {
         when (call.method) {
+            "watchReaders", "unwatchReaders" -> {
+                watchingReaders = call.method == "watchReaders"
+                result.success(null)
+            }
+
+            "openReader", "closeReader" -> {
+                val name = call.argument<String>("reader")
+                val id = call.argument<Int>("id")
+                if (name == null || id == null) {
+                    result.error("CCID_INVALID_ARGUMENT", "Missing reader or id", null)
+                    return
+                }
+                if (call.method == "closeReader") {
+                    if (watches[name]?.id == id) watches.remove(name)?.close()
+                    result.success(null)
+                } else {
+                    try {
+                        listReaders()
+                        connect(name, result, id)
+                    } catch (error: Exception) {
+                        result.error("CCID_READER_CONNECT_ERROR", error.message, null)
+                    }
+                }
+            }
+
             "listReaders" -> {
                 try {
                     result.success(listReaders())
                 } catch (error: Exception) {
                     result.error("CCID_LIST_READERS_ERROR", error.message, null)
+                }
+            }
+
+            "connectWatched" -> {
+                val name = call.argument<String>("reader")
+                val watch = watches[name]
+                if (watch == null || watch.id != call.argument<Int>("id")) {
+                    result.error("CCID_READER_NOT_FOUND", "Reader disconnected", null)
+                } else {
+                    watch.connect(result)
                 }
             }
 
@@ -163,7 +203,12 @@ class CcidPlugin : FlutterPlugin, MethodCallHandler {
                     result.error("CCID_READER_NOT_FOUND", "Reader not found", null)
                     return
                 }
-                val ccid = reader.ccid
+                val watch = watches[name]
+                if (watch?.id != call.argument<Int>("id")) {
+                    result.error("CCID_READER_NOT_FOUND", "Reader changed", null)
+                    return
+                }
+                val ccid = watch?.device ?: reader.ccid
                 if (ccid == null) {
                     result.error("CCID_READER_NOT_CONNECTED", "Reader not connected", null)
                     return
@@ -180,9 +225,9 @@ class CcidPlugin : FlutterPlugin, MethodCallHandler {
                 pendingTransceives.add(pendingTransceive)
                 ioExecutor.execute {
                     val response = try {
+                        watch?.checkConnected()
                         ccid.xfrBlock(capdu.hexToByteArray()).toHexString()
                     } catch (error: Exception) {
-                        Log.e(TAG, "Failed to transceive", error)
                         error
                     }
                     mainHandler.post {
@@ -198,6 +243,15 @@ class CcidPlugin : FlutterPlugin, MethodCallHandler {
                             )
                         }
                     }
+                }
+            }
+
+            "disconnectWatched" -> {
+                val watch = watches[call.argument<String>("reader")]
+                if (watch != null && watch.id == call.argument<Int>("id")) {
+                    watch.disconnect(result)
+                } else {
+                    result.success(null)
                 }
             }
 
@@ -234,6 +288,9 @@ class CcidPlugin : FlutterPlugin, MethodCallHandler {
     }
 
     override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
+        watchingReaders = false
+        watches.values.forEach { it.close() }
+        watches.clear()
         channel.setMethodCallHandler(null)
         if (receiverRegistered) {
             context.unregisterReceiver(usbReceiver)
@@ -286,6 +343,10 @@ class CcidPlugin : FlutterPlugin, MethodCallHandler {
             }
         }
 
+        // Never route an old handle to a different device after name disambiguation.
+        watches.keys.toList().forEach { name ->
+            if (readers[name]?.id != newReaders[name]?.id) watches.remove(name)?.close()
+        }
         val newReaderIds = newReaders.values.mapTo(mutableSetOf()) { it.id }
         readers.values
             .filter { it.id !in newReaderIds }
@@ -308,7 +369,7 @@ class CcidPlugin : FlutterPlugin, MethodCallHandler {
         return readers.keys.toList()
     }
 
-    private fun connect(name: String, result: Result) {
+    private fun connect(name: String, result: Result, watchId: Int? = null) {
         val reader = readers[name]
         if (reader == null) {
             result.error("CCID_READER_NOT_FOUND", "Reader not found", null)
@@ -321,7 +382,7 @@ class CcidPlugin : FlutterPlugin, MethodCallHandler {
             return
         }
 
-        if (reader.ccid != null) {
+        if (reader.ccid != null || watches.containsKey(name)) {
             result.error("CCID_READER_ALREADY_CONNECTED", "Reader already connected", null)
             return
         }
@@ -333,7 +394,7 @@ class CcidPlugin : FlutterPlugin, MethodCallHandler {
 
         if (!usbManager.hasPermission(device)) {
             // Request permission
-            val pendingConnection = PendingConnection(result)
+            val pendingConnection = PendingConnection(result, watchId, name)
             pendingConnections[reader.id] = pendingConnection
             val intent = Intent(ACTION_USB_PERMISSION)
             intent.putExtra(EXTRA_DEVICE_NAME, reader.deviceName)
@@ -354,7 +415,6 @@ class CcidPlugin : FlutterPlugin, MethodCallHandler {
                 usbManager.requestPermission(device, pendingIntent)
             } catch (error: Exception) {
                 pendingConnections.remove(reader.id, pendingConnection)
-                Log.e(TAG, "Failed to request USB permission", error)
                 result.error(
                     "CCID_USB_PERMISSION_ERROR",
                     error.message ?: "Failed to request USB permission",
@@ -363,7 +423,7 @@ class CcidPlugin : FlutterPlugin, MethodCallHandler {
             }
             return
         } else {
-            val pendingConnection = PendingConnection(result)
+            val pendingConnection = PendingConnection(result, watchId, name)
             pendingConnections[reader.id] = pendingConnection
             startConnection(reader, device, pendingConnection)
         }
@@ -379,9 +439,8 @@ class CcidPlugin : FlutterPlugin, MethodCallHandler {
             var ccid: Ccid? = null
             var connectionError: Exception? = null
             try {
-                ccid = connectToInterface(device, reader.interfaceIdx)
+                ccid = connectToInterface(device, reader.interfaceIdx, pendingConnection.watchId != null)
             } catch (error: Exception) {
-                Log.e(TAG, "Failed to connect", error)
                 connectionError = error
             }
 
@@ -391,14 +450,20 @@ class CcidPlugin : FlutterPlugin, MethodCallHandler {
                     return@post
                 }
                 val readerEntry = readers.entries.firstOrNull { it.value.id == reader.id }
-                if (readerEntry == null) {
+                if (readerEntry == null || readerEntry.key != pendingConnection.name) {
                     ccid?.let(::closeAsync)
                     pendingConnection.result.error(
                         "CCID_READER_NOT_FOUND", "Reader disconnected", null
                     )
                     return@post
                 }
-                if (ccid != null) {
+                if (ccid != null && pendingConnection.watchId != null) {
+                    val watch = SlotWatch(readerEntry.key, pendingConnection.watchId, ccid,
+                        channel, mainHandler, ioExecutor)
+                    watches[readerEntry.key] = watch
+                    pendingConnection.result.success(watch.snapshot())
+                    watch.start()
+                } else if (ccid != null) {
                     readers[readerEntry.key] = readerEntry.value.copy(ccid = ccid)
                     pendingConnection.result.success(null)
                 } else {
@@ -412,12 +477,10 @@ class CcidPlugin : FlutterPlugin, MethodCallHandler {
         }
     }
 
-    @OptIn(ExperimentalStdlibApi::class)
-    private fun connectToInterface(device: UsbDevice, interfaceIdx: Int): Ccid? {
+    private fun connectToInterface(device: UsbDevice, interfaceIdx: Int, watching: Boolean): Ccid? {
         val usbInterface = device.getInterface(interfaceIdx)
         val usbConnection = usbManager.openDevice(device)
         if (usbConnection == null) {
-            Log.e(TAG, "Failed to open device")
             return null
         }
         val endpoints: Pair<UsbEndpoint, UsbEndpoint>
@@ -428,7 +491,6 @@ class CcidPlugin : FlutterPlugin, MethodCallHandler {
             throw error
         }
         if (!usbConnection.claimInterface(usbInterface, true)) {
-            Log.e(TAG, "Failed to claim interface")
             usbConnection.close()
             return null
         }
@@ -438,12 +500,14 @@ class CcidPlugin : FlutterPlugin, MethodCallHandler {
         try {
             val descriptor = ccid.getDescriptor(usbInterface.id)
             if (descriptor?.supportsProtocol(Protocol.T1) != true) {
-                Log.d(TAG, "Unsupported protocol")
                 ccid.close()
                 return null
             }
-            val atr = ccid.iccPowerOn()
-            Log.d(TAG, "ATR: ${atr.toHexString()}")
+            if (watching) {
+                ccid.initialStatus = ccid.slotStatus()
+            } else {
+                ccid.iccPowerOn()
+            }
             return ccid
         } catch (error: Exception) {
             ccid.close()
@@ -513,7 +577,6 @@ class CcidPlugin : FlutterPlugin, MethodCallHandler {
     }
 
     companion object {
-        private val TAG = FlutterPlugin::class.java.name
         private const val ACTION_USB_PERMISSION = "im.nfc.ccid.USB_PERMISSION"
         private const val EXTRA_DEVICE_NAME = "deviceName"
         private const val EXTRA_INTERFACE_INDEX = "interfaceIdx"
@@ -530,7 +593,7 @@ class CcidPlugin : FlutterPlugin, MethodCallHandler {
 
     private data class ReaderId(val deviceName: String, val interfaceIdx: Int)
 
-    private class PendingConnection(val result: Result) {
+    private class PendingConnection(val result: Result, val watchId: Int?, val name: String) {
         private var started = false
 
         fun markStarted(): Boolean {

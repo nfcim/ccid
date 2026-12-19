@@ -6,6 +6,17 @@ import org.junit.Test
 
 class CcidMessageTest {
     @Test
+    fun slotStatusDistinguishesEmptyFromUnpoweredAndFailedCommands() {
+        fun status(value: Int) = CcidRdrToPcMessage.parseHeader(
+            byteArrayOf(0x81.toByte(), 0, 0, 0, 0, 0, 1, value.toByte(), 0, 0)
+        ).checkedSlotStatus()
+
+        assertEquals(1, status(1))
+        assertEquals(2, status(2))
+        assertThrows(CcidException::class.java) { status(0x42) }
+    }
+
+    @Test
     fun parseHeaderReadsLittleEndianLength() {
         val message = CcidRdrToPcMessage.parseHeader(
             byteArrayOf(

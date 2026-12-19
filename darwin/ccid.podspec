@@ -4,12 +4,12 @@
 #
 Pod::Spec.new do |s|
   s.name             = 'ccid'
-  s.version          = '0.1.9'
+  s.version          = '0.2.0'
   s.summary          = 'Flutter CCID Plugin.'
   s.description      = <<-DESC
 A Flutter plugin for CCID support on iOS and macOS.
                        DESC
-  s.homepage         = 'http://nfc.im'
+  s.homepage         = 'https://github.com/nfcim/ccid'
   s.license          = { :file => '../LICENSE' }
   s.author           = { 'nfcim' => 'info@nfc.im' }
   s.source           = { :path => '.' }

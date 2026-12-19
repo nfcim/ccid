@@ -1,3 +1,9 @@
+## 0.2.0
+
+* Add reader and slot monitoring on Windows, Linux, macOS, iOS and Android.
+* Keep readers open across card changes and reject expired card handles.
+* Report a timeout if CryptoTokenKit cannot start a session within 10 seconds.
+
 ## 0.1.9
 
 * Run Android CCID I/O off the Flutter platform thread and serialize operations.

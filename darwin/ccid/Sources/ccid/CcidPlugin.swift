@@ -55,6 +55,8 @@ public class CcidPlugin: NSObject, FlutterPlugin {
             self.card = card
         }
 
+        var awaitingSession: Bool { !began && !ended }
+
         func markBegan() {
             began = true
         }
@@ -73,10 +75,63 @@ public class CcidPlugin: NSObject, FlutterPlugin {
         let run: () -> Void
     }
 
+    private final class Watch {
+        let id: Int
+        let slot: TKSmartCardSlot
+        var observation: NSKeyValueObservation?
+        var validity: NSKeyValueObservation?
+        var timer: Timer?
+        var lastState: TKSmartCardSlot.State
+
+        deinit { timer?.invalidate() }
+
+        init(id: Int, slot: TKSmartCardSlot) {
+            self.id = id
+            self.slot = slot
+            lastState = slot.state
+        }
+
+        func snapshot(_ state: TKSmartCardSlot.State) -> [String: Any] {
+            let value: String
+            switch state {
+            case .missing: value = "unavailable"
+            case .empty: value = "absent"
+            case .probing: value = "probing"
+            case .muteCard: value = "mute"
+            case .validCard: value = "present"
+            @unknown default: value = "unknown"
+            }
+            var data: [String: Any] = ["reader": slot.name, "id": id, "state": value]
+            if state == .validCard, let atr = slot.atr {
+                data["atr"] = FlutterStandardTypedData(bytes: atr.bytes)
+            }
+            return data
+        }
+    }
+
+    private var watches: [String: Watch] = [:]
+    private var channel: FlutterMethodChannel?
+    private var slotsObservation: NSKeyValueObservation?
     var cards: [String: TKSmartCard] = [:]
     private var pendingTransceives: [String: [PendingTransceive]] = [:]
     private var activeTransceives: [String: PendingTransceive] = [:]
     private var connectionGenerations: [String: Int] = [:]
+
+    private func publish(_ watch: Watch, _ state: TKSmartCardSlot.State) {
+        let name = watch.slot.name
+        guard watches[name] === watch else { return }
+        let invalid = cards[name]?.isValid == false
+        guard watch.lastState != state || invalid else { return }
+        watch.lastState = state
+        if state != .validCard || invalid {
+            watch.validity = nil
+            cards.removeValue(forKey: name)
+            resetTransceives(reader: name, message: "Slot changed")
+        }
+        var data = watch.snapshot(state)
+        if invalid { data["replaced"] = true }
+        channel?.invokeMethod("slotStatus", arguments: data)
+    }
 
     public static func register(with registrar: FlutterPluginRegistrar) {
         #if os(iOS)
@@ -86,11 +141,63 @@ public class CcidPlugin: NSObject, FlutterPlugin {
         #endif
         let channel = FlutterMethodChannel(name: "ccid", binaryMessenger: messenger)
         let instance = CcidPlugin()
+        instance.channel = channel
         registrar.addMethodCallDelegate(instance, channel: channel)
     }
 
     public func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
         switch call.method {
+        case "watchReaders":
+            slotsObservation = TKSmartCardSlotManager.default?.observe(\.slotNames, options: [.initial, .new]) {
+                [weak self] manager, _ in
+                DispatchQueue.main.async {
+                    self?.channel?.invokeMethod("readersChanged", arguments: manager.slotNames)
+                }
+            }
+            result(nil)
+
+        case "unwatchReaders":
+            slotsObservation = nil
+            result(nil)
+
+        case "openReader", "closeReader":
+            guard let args = call.arguments as? [String: Any],
+                  let reader = args["reader"] as? String, let id = args["id"] as? Int else {
+                result(FlutterError(code: "INVALID_ARGUMENT", message: "Missing reader or id", details: nil))
+                return
+            }
+            if call.method == "closeReader" {
+                if watches[reader]?.id == id {
+                    watches.removeValue(forKey: reader)
+                    cards.removeValue(forKey: reader)
+                    resetTransceives(reader: reader, message: "Reader closed")
+                }
+                result(nil)
+                return
+            }
+            guard let slot = TKSmartCardSlotManager.default?.slotNamed(reader) else {
+                result(FlutterError(code: "INVALID_READER", message: "Reader not found", details: nil))
+                return
+            }
+            let watch = Watch(id: id, slot: slot)
+            watches[reader] = watch
+            watch.observation = slot.observe(\.state, options: [.new]) { [weak self, weak watch] slot, change in
+                // KVO may omit the enum in change.newValue. Sample it before dispatch.
+                let state = change.newValue ?? slot.state
+                DispatchQueue.main.async {
+                    guard let watch = watch else { return }
+                    self?.publish(watch, state)
+                }
+            }
+            // Some drivers coalesce slot transitions. Check the original card's
+            // validity too, even when the slot already reports another valid card.
+            watch.timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self, weak watch] _ in
+                guard let watch = watch else { return }
+                self?.publish(watch, watch.slot.state)
+            }
+            watch.lastState = slot.state
+            result(watch.snapshot(watch.lastState))
+
         case "listReaders":
             let manager = TKSmartCardSlotManager.default
             result(manager?.slotNames ?? [])
@@ -101,10 +208,18 @@ public class CcidPlugin: NSObject, FlutterPlugin {
                 return
             }
             let manager = TKSmartCardSlotManager.default
-            if let slot = manager?.slotNamed(reader) {
+            if let slot = watches[reader]?.slot ?? manager?.slotNamed(reader) {
                 if let card = slot.makeSmartCard() {
                     resetTransceives(reader: reader, message: "Card was reconnected")
                     cards[reader] = card
+                    if let watch = watches[reader] {
+                        watch.validity = card.observe(\.isValid, options: [.new]) { [weak self, weak watch] _, _ in
+                            DispatchQueue.main.async {
+                                guard let watch = watch else { return }
+                                self?.publish(watch, watch.slot.state)
+                            }
+                        }
+                    }
                     result(nil)
                 } else {
                     result(FlutterError(code: "NO_CARD", message: "Failed to find a card", details: nil))
@@ -180,6 +295,7 @@ public class CcidPlugin: NSObject, FlutterPlugin {
                 result(FlutterError(code: "INVALID_ARGUMENT", message: "Reader name is required", details: nil))
                 return
             }
+            watches[reader]?.validity = nil
             cards.removeValue(forKey: reader)
             resetTransceives(reader: reader, message: "Card was disconnected")
             result(nil)
@@ -219,6 +335,18 @@ public class CcidPlugin: NSObject, FlutterPlugin {
             return
         }
         activeTransceives[reader] = transceive
+        // A busy system service can leave beginSession pending indefinitely.
+        // Bound acquisition only. Never time out or replay a transmitted APDU.
+        let session = transceive.session
+        let completion = transceive.completion
+        let generation = transceive.generation
+        DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self, weak completion, weak session] in
+            guard let self = self, let completion = completion,
+                  !completion.isCompleted, session?.awaitingSession == true else { return }
+            completion.complete(FlutterError(code: "BEGIN_SESSION_TIMEOUT",
+                message: "Timed out waiting for the smart card session", details: nil))
+            self.finishTransceive(reader: reader, generation: generation)
+        }
         transceive.run()
     }
 
@@ -236,7 +364,8 @@ public class CcidPlugin: NSObject, FlutterPlugin {
         cancelledTransceives.forEach { $0.completion.complete(error) }
 
         if let activeTransceive = activeTransceives.removeValue(forKey: reader) {
-            activeTransceive.session.endIfNeeded()
+            // The native callback still owns endSession. Ending a session
+            // during an outstanding transmit can block the next acquisition.
             activeTransceive.completion.complete(error)
         }
     }

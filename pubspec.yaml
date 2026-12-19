@@ -1,6 +1,6 @@
 name: ccid
 description: "A Flutter plugin for smart card reader using CCID protocol with PC/SC-like APIs."
-version: 0.1.9
+version: 0.2.0
 homepage: https://github.com/nfcim/ccid
 
 environment:
@@ -12,8 +12,8 @@ dependencies:
     sdk: flutter
   dart_pcsc: ^2.0.2
   plugin_platform_interface: ^2.1.8
-  platform_detector: ^0.2.0
   convert: ^3.1.2
+  ffi: ^2.1.2
 
 dev_dependencies:
   flutter_test:
